@@ -1,9 +1,12 @@
 """ChromaDB-backed MemPalace storage backend (RFC 001 reference implementation)."""
 
+from __future__ import annotations
+
 import datetime as _dt
 import logging
 import os
 import sqlite3
+from functools import cached_property
 from typing import Any, Optional
 
 import chromadb
@@ -120,8 +123,7 @@ def quarantine_stale_hnsw(palace_path: str, stale_seconds: float = 3600.0) -> li
             os.rename(seg_dir, target)
             moved.append(target)
             logger.warning(
-                "Quarantined stale HNSW segment %s "
-                "(sqlite %.0fs newer than HNSW); renamed to %s",
+                "Quarantined stale HNSW segment %s (sqlite %.0fs newer than HNSW); renamed to %s",
                 seg_dir,
                 sqlite_mtime - hnsw_mtime,
                 target,
@@ -161,6 +163,135 @@ def _fix_blob_seq_ids(palace_path: str) -> None:
             conn.commit()
     except Exception:
         logger.exception("Could not fix BLOB seq_ids in %s", db_path)
+
+
+# ---------------------------------------------------------------------------
+# ONNX thread cap — MEMPAL_MAX_THREADS
+# ---------------------------------------------------------------------------
+#
+# ChromaDB's default embedding function (``ONNXMiniLM_L6_V2``) creates an
+# ONNX Runtime ``InferenceSession`` with default thread settings. On machines
+# with many cores ORT spawns ≈physical-core-count workers in its intra_op
+# pool, and the pool ignores ``OMP_NUM_THREADS`` / ``MKL_NUM_THREADS`` /
+# ``OPENBLAS_NUM_THREADS`` — ORT has its own pool. Unthrottled, a background
+# mine can peg 400–500 %% CPU.
+#
+# Fix: subclass ``ONNXMiniLM_L6_V2`` and override the ``model`` cached
+# property so the session is built with explicit ``SessionOptions`` capping
+# ``intra_op_num_threads`` and ``inter_op_num_threads=1``. Controlled by
+# ``MEMPAL_MAX_THREADS`` (default 2; set to ``0`` / ``off`` / ``default`` to
+# restore chromadb's out-of-the-box behaviour).
+#
+# ``hnsw:num_threads`` is also written into collection metadata on create so
+# the hnswlib C++ pool respects the same cap for bulk ``add`` bursts.
+
+_CAPPED_EMBEDDER_CACHE: dict[int, Any] = {}
+
+_DEFAULT_THREAD_CAP = 2
+
+
+def _read_thread_cap() -> int:
+    """Return the ONNX intra_op thread cap from ``MEMPAL_MAX_THREADS``.
+
+    * Unset → ``_DEFAULT_THREAD_CAP`` (2).
+    * ``"0"`` / ``"off"`` / ``"default"`` / ``"none"`` → 0 (chromadb defaults).
+    * Positive int → that int.
+    * Anything else → 0 with a warning (fail-open: never break mining on a typo).
+    """
+    raw = os.environ.get("MEMPAL_MAX_THREADS")
+    if raw is None:
+        return _DEFAULT_THREAD_CAP
+    raw = raw.strip().lower()
+    if raw in ("", "0", "off", "default", "none"):
+        return 0
+    try:
+        n = int(raw)
+    except ValueError:
+        logger.warning(
+            "MEMPAL_MAX_THREADS=%r is not an integer; leaving chromadb defaults",
+            raw,
+        )
+        return 0
+    return n if n > 0 else 0
+
+
+def _build_capped_embedder(n: int):
+    """Return a ``ONNXMiniLM_L6_V2`` embedder with ``intra_op_num_threads=n``.
+
+    Returns ``None`` when ``n <= 0`` (caller should pass no ``embedding_function``
+    so chromadb applies its own defaults), or when chromadb's embedding-function
+    utilities are unavailable for any reason.
+
+    Instances are cached per ``n`` so repeated ``get_collection`` calls reuse
+    the same loaded ONNX session.
+    """
+    if n <= 0:
+        return None
+    cached = _CAPPED_EMBEDDER_CACHE.get(n)
+    if cached is not None:
+        return cached
+    try:
+        from chromadb.utils import embedding_functions
+    except ImportError:
+        logger.warning(
+            "chromadb.utils.embedding_functions unavailable; thread cap skipped",
+        )
+        return None
+
+    class _CappedONNXMiniLM(embedding_functions.ONNXMiniLM_L6_V2):
+        """ONNX MiniLM embedder with capped ORT intra_op thread pool.
+
+        Identity (``name()``) is inherited from the parent so collections
+        created with chromadb's default embedder accept this one without
+        tripping the embedding-function identity check.
+        """
+
+        _mempal_thread_cap = n
+
+        @cached_property
+        def model(self):  # type: ignore[override]
+            so = self.ort.SessionOptions()
+            so.log_severity_level = 3
+            so.intra_op_num_threads = self._mempal_thread_cap
+            so.inter_op_num_threads = 1
+            if not self._preferred_providers:
+                self._preferred_providers = ["CPUExecutionProvider"]
+            return self.ort.InferenceSession(
+                os.path.join(self.DOWNLOAD_PATH, self.EXTRACTED_FOLDER_NAME, "model.onnx"),
+                providers=self._preferred_providers,
+                sess_options=so,
+            )
+
+    instance = _CappedONNXMiniLM()
+    _CAPPED_EMBEDDER_CACHE[n] = instance
+    return instance
+
+
+def _open_with_capped_embedder(opener, kwargs: dict, embedder):
+    """Call ``opener(**kwargs)`` with ``embedder`` attached, falling back on identity mismatch.
+
+    ChromaDB 1.5+ rejects attaching a new embedding function to a collection
+    whose persisted identity doesn't match (e.g. legacy palaces created with
+    the sentinel ``"default"`` embedder vs our subclass's inherited
+    ``"onnx_mini_lm_l6_v2"``). When that happens, drop the embedder and retry
+    — the cap only matters during embedding, and legacy collections will keep
+    using their persisted function. A warning is logged so the operator knows
+    the thread cap is not active for that palace.
+    """
+    if embedder is None:
+        return opener(**kwargs)
+    try:
+        return opener(**{**kwargs, "embedding_function": embedder})
+    except ValueError as exc:
+        if "embedding function" not in str(exc).lower():
+            raise
+        logger.warning(
+            "ChromaDB rejected capped embedder for %s (%s); "
+            "retrying without thread cap — mine CPU may not be throttled for this palace.",
+            kwargs.get("name", "<unknown>"),
+            exc,
+        )
+        return opener(**kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -533,12 +664,23 @@ class ChromaBackend(BaseBackend):
         if options and isinstance(options, dict):
             hnsw_space = options.get("hnsw_space", hnsw_space)
 
+        thread_cap = _read_thread_cap()
+        embedder = _build_capped_embedder(thread_cap)
+
         if create:
-            collection = client.get_or_create_collection(
-                collection_name, metadata={"hnsw:space": hnsw_space}
+            meta: dict[str, Any] = {"hnsw:space": hnsw_space}
+            if thread_cap > 0:
+                meta["hnsw:num_threads"] = thread_cap
+            create_kwargs: dict[str, Any] = {
+                "name": collection_name,
+                "metadata": meta,
+            }
+            collection = _open_with_capped_embedder(
+                client.get_or_create_collection, create_kwargs, embedder
             )
         else:
-            collection = client.get_collection(collection_name)
+            get_kwargs: dict[str, Any] = {"name": collection_name}
+            collection = _open_with_capped_embedder(client.get_collection, get_kwargs, embedder)
         return ChromaCollection(collection)
 
     def close_palace(self, palace) -> None:
