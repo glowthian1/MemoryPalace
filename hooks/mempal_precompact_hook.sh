@@ -72,6 +72,10 @@ echo "[$(date '+%H:%M:%S')] PRE-COMPACT triggered for session $SESSION_ID" >> "$
 if [ -n "$MEMPAL_DIR" ] && [ -d "$MEMPAL_DIR" ]; then
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     REPO_DIR="$(dirname "$SCRIPT_DIR")"
+    # Cap ONNX intra_op threads so the synchronous mine doesn't pin every
+    # core on multi-core hosts. See _read_thread_cap() in backends/chroma.py.
+    # TOKENIZERS_PARALLELISM=false silences the Hugging Face fork warning.
+    export MEMPAL_MAX_THREADS=2 TOKENIZERS_PARALLELISM=false
     mempalace mine "$MEMPAL_DIR" >> "$STATE_DIR/hook.log" 2>&1
 fi
 

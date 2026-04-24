@@ -169,6 +169,10 @@ if [ "$SINCE_LAST" -ge "$SAVE_INTERVAL" ] && [ "$EXCHANGE_COUNT" -gt 0 ]; then
         MINE_DIR="$MEMPAL_DIR"
     fi
     if [ -n "$MINE_DIR" ]; then
+        # Cap ONNX intra_op threads so the background mine doesn't pin every
+        # core on multi-core hosts. See _read_thread_cap() in backends/chroma.py.
+        # TOKENIZERS_PARALLELISM=false silences the Hugging Face fork warning.
+        export MEMPAL_MAX_THREADS=2 TOKENIZERS_PARALLELISM=false
         mempalace mine "$MINE_DIR" >> "$STATE_DIR/hook.log" 2>&1 &
     fi
 

@@ -13,6 +13,9 @@ from mempalace.backends import (
     get_backend,
 )
 from mempalace.backends.chroma import (
+    _CAPPED_EMBEDDER_CACHE,
+    _build_capped_embedder,
+    _read_thread_cap,
     ChromaBackend,
     ChromaCollection,
     _fix_blob_seq_ids,
@@ -443,3 +446,236 @@ def test_quarantine_stale_hnsw_skips_already_quarantined(tmp_path):
     moved = quarantine_stale_hnsw(str(palace), stale_seconds=3600.0)
     assert moved == []
     assert drift.exists()
+
+
+# ── MEMPAL_MAX_THREADS: ONNX intra_op cap ────────────────────────────────
+
+
+@pytest.fixture(autouse=False)
+def _clear_embedder_cache():
+    """Reset the per-thread embedder singleton between tests so they don't leak."""
+    _CAPPED_EMBEDDER_CACHE.clear()
+    yield
+    _CAPPED_EMBEDDER_CACHE.clear()
+
+
+def test_read_thread_cap_default(monkeypatch):
+    """Unset MEMPAL_MAX_THREADS → default cap of 2."""
+    monkeypatch.delenv("MEMPAL_MAX_THREADS", raising=False)
+    assert _read_thread_cap() == 2
+
+
+@pytest.mark.parametrize("value", ["0", "off", "default", "none", "", "  "])
+def test_read_thread_cap_disabled_values(monkeypatch, value):
+    """Sentinel strings disable the cap (return 0 → chromadb defaults)."""
+    monkeypatch.setenv("MEMPAL_MAX_THREADS", value)
+    assert _read_thread_cap() == 0
+
+
+@pytest.mark.parametrize("value,expected", [("1", 1), ("2", 2), ("4", 4), ("16", 16)])
+def test_read_thread_cap_positive_int(monkeypatch, value, expected):
+    monkeypatch.setenv("MEMPAL_MAX_THREADS", value)
+    assert _read_thread_cap() == expected
+
+
+def test_read_thread_cap_bad_value_is_disabled(monkeypatch, caplog):
+    """Non-integer input falls back to 0 (no cap) and logs a warning."""
+    monkeypatch.setenv("MEMPAL_MAX_THREADS", "banana")
+    with caplog.at_level("WARNING"):
+        assert _read_thread_cap() == 0
+    assert any("MEMPAL_MAX_THREADS" in r.message for r in caplog.records)
+
+
+def test_read_thread_cap_negative_is_disabled(monkeypatch):
+    monkeypatch.setenv("MEMPAL_MAX_THREADS", "-1")
+    assert _read_thread_cap() == 0
+
+
+def test_build_capped_embedder_zero_returns_none(_clear_embedder_cache):
+    """n <= 0 → None (caller passes no embedding_function → chromadb defaults)."""
+    assert _build_capped_embedder(0) is None
+    assert _build_capped_embedder(-1) is None
+    assert _CAPPED_EMBEDDER_CACHE == {}
+
+
+def test_build_capped_embedder_caches_instance(_clear_embedder_cache):
+    """Two calls with the same n return the same instance (one ONNX session)."""
+    first = _build_capped_embedder(2)
+    second = _build_capped_embedder(2)
+    assert first is not None
+    assert first is second
+
+
+def test_build_capped_embedder_records_cap(_clear_embedder_cache):
+    """Instance exposes its cap via ``_mempal_thread_cap`` for introspection."""
+    embedder = _build_capped_embedder(3)
+    assert embedder is not None
+    assert embedder._mempal_thread_cap == 3
+
+
+def test_build_capped_embedder_inherits_chroma_name(_clear_embedder_cache):
+    """name() must match the parent so existing collections accept us."""
+    from chromadb.utils import embedding_functions
+
+    embedder = _build_capped_embedder(2)
+    assert embedder is not None
+    assert embedder.name() == embedding_functions.ONNXMiniLM_L6_V2.name()
+
+
+def test_build_capped_embedder_applies_session_options(_clear_embedder_cache):
+    """The ``model`` cached_property must build an ORT session with our cap.
+
+    Monkey-patches ``self.ort`` on the embedder instance so we don't download
+    the real 90 MB ONNX model; instead we capture the SessionOptions passed to
+    ``InferenceSession`` and assert on them.
+    """
+    embedder = _build_capped_embedder(2)
+    assert embedder is not None
+
+    captured: dict = {}
+
+    class _FakeSessionOptions:
+        def __init__(self):
+            self.intra_op_num_threads = None
+            self.inter_op_num_threads = None
+            self.log_severity_level = None
+
+    class _FakeORT:
+        SessionOptions = _FakeSessionOptions
+
+        @staticmethod
+        def InferenceSession(*args, **kwargs):
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+            return "fake-session"
+
+        @staticmethod
+        def get_available_providers():
+            return ["CPUExecutionProvider"]
+
+    embedder.ort = _FakeORT
+    embedder._preferred_providers = None
+    # Drop any previously-materialized cached_property so ``model`` re-runs.
+    embedder.__dict__.pop("model", None)
+
+    session = embedder.model
+    assert session == "fake-session"
+    so = captured["kwargs"]["sess_options"]
+    assert so.intra_op_num_threads == 2
+    assert so.inter_op_num_threads == 1
+    assert so.log_severity_level == 3
+    assert captured["kwargs"]["providers"] == ["CPUExecutionProvider"]
+
+
+def test_get_collection_passes_embedder_and_hnsw_threads(tmp_path, monkeypatch):
+    """When MEMPAL_MAX_THREADS is set, get_collection must pass both knobs.
+
+    Uses a fake chromadb client that captures what get_or_create_collection
+    is called with, so we don't need a real ONNX model or palace.
+    """
+    monkeypatch.setenv("MEMPAL_MAX_THREADS", "2")
+
+    captured: dict = {}
+
+    class _FakeClient:
+        def get_or_create_collection(self, **kwargs):
+            captured["create"] = kwargs
+            return _FakeCollection()
+
+        def get_collection(self, **kwargs):
+            captured["get"] = kwargs
+            return _FakeCollection()
+
+    backend = ChromaBackend()
+    # Short-circuit _client so we don't touch PersistentClient or the FS.
+    monkeypatch.setattr(backend, "_client", lambda _path: _FakeClient())
+    # Trick create=True past the path check by actually making the dir.
+    palace = tmp_path / "palace"
+    palace.mkdir()
+
+    backend.get_collection(str(palace), "drawers", create=True)
+
+    create_kwargs = captured["create"]
+    assert create_kwargs["name"] == "drawers"
+    meta = create_kwargs["metadata"]
+    assert meta["hnsw:space"] == "cosine"
+    assert meta["hnsw:num_threads"] == 2
+    assert "embedding_function" in create_kwargs
+    assert create_kwargs["embedding_function"]._mempal_thread_cap == 2
+
+
+def test_get_collection_omits_embedder_when_cap_disabled(tmp_path, monkeypatch):
+    """MEMPAL_MAX_THREADS=0 → no embedding_function passed, no hnsw:num_threads."""
+    monkeypatch.setenv("MEMPAL_MAX_THREADS", "0")
+
+    captured: dict = {}
+
+    class _FakeClient:
+        def get_or_create_collection(self, **kwargs):
+            captured["create"] = kwargs
+            return _FakeCollection()
+
+    backend = ChromaBackend()
+    monkeypatch.setattr(backend, "_client", lambda _path: _FakeClient())
+    palace = tmp_path / "palace"
+    palace.mkdir()
+
+    backend.get_collection(str(palace), "drawers", create=True)
+
+    create_kwargs = captured["create"]
+    assert "embedding_function" not in create_kwargs
+    assert "hnsw:num_threads" not in create_kwargs["metadata"]
+    assert create_kwargs["metadata"]["hnsw:space"] == "cosine"
+
+
+def test_get_collection_falls_back_on_embedding_identity_mismatch(tmp_path, monkeypatch, caplog):
+    """Legacy palaces persisted the sentinel ``"default"`` embedder; our subclass
+    reports ``"onnx_mini_lm_l6_v2"`` so chromadb raises ``ValueError``. The
+    backend must retry without the embedder and log a warning so the user
+    knows the cap isn't active for that palace.
+    """
+    monkeypatch.setenv("MEMPAL_MAX_THREADS", "2")
+
+    calls: list[dict] = []
+
+    class _FakeClient:
+        def get_collection(self, **kwargs):
+            calls.append(kwargs)
+            # First attempt (with embedder) fails; second (without) succeeds.
+            if "embedding_function" in kwargs:
+                raise ValueError(
+                    "Embedding function conflict: new: onnx_mini_lm_l6_v2 vs persisted: default"
+                )
+            return _FakeCollection()
+
+    backend = ChromaBackend()
+    monkeypatch.setattr(backend, "_client", lambda _path: _FakeClient())
+    palace = tmp_path / "palace"
+    palace.mkdir()
+
+    with caplog.at_level("WARNING"):
+        collection = backend.get_collection(str(palace), "drawers", create=False)
+
+    assert isinstance(collection, ChromaCollection)
+    # First call had embedder; second (fallback) didn't.
+    assert len(calls) == 2
+    assert "embedding_function" in calls[0]
+    assert "embedding_function" not in calls[1]
+    assert any("rejected capped embedder" in r.message.lower() for r in caplog.records)
+
+
+def test_get_collection_reraises_unrelated_value_errors(tmp_path, monkeypatch):
+    """Only identity-mismatch ValueErrors trigger fallback; others propagate."""
+    monkeypatch.setenv("MEMPAL_MAX_THREADS", "2")
+
+    class _FakeClient:
+        def get_collection(self, **kwargs):
+            raise ValueError("some unrelated boom")
+
+    backend = ChromaBackend()
+    monkeypatch.setattr(backend, "_client", lambda _path: _FakeClient())
+    palace = tmp_path / "palace"
+    palace.mkdir()
+
+    with pytest.raises(ValueError, match="unrelated boom"):
+        backend.get_collection(str(palace), "drawers", create=False)
